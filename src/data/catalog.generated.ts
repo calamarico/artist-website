@@ -4,12 +4,47 @@
 import type { LabelStats, Release } from "./artist";
 
 export const labelStats: LabelStats = {
-  "releases": 128,
+  "releases": 129,
   "artists": 17,
   "founded": 2022
 };
 
 export const releases: Release[] = [
+  {
+    "id": "3sexE3l9Ws9rJcfckW4sNa",
+    "name": "Skull Cult",
+    "type": "SINGLE",
+    "date": "2026-11-27",
+    "datePrecision": "DAY",
+    "trackCount": 1,
+    "coverArt": "https://i.scdn.co/image/ab67616d0000b27348bfdd4fd854499d251e9f06",
+    "spotifyUrl": "https://open.spotify.com/album/3sexE3l9Ws9rJcfckW4sNa",
+    "artists": [
+      {
+        "id": "69pHpbXQUapyazWqZw1O2d",
+        "name": "Kalamarico",
+        "spotifyUrl": "https://open.spotify.com/artist/69pHpbXQUapyazWqZw1O2d"
+      }
+    ],
+    "isPrimaryArtist": true,
+    "tracks": [
+      {
+        "id": "6PJlpYnu5nWyRkPSUspyx5",
+        "name": "Skull Cult",
+        "trackNumber": 1,
+        "durationMs": 248413,
+        "spotifyUrl": "https://open.spotify.com/track/6PJlpYnu5nWyRkPSUspyx5",
+        "artists": [
+          {
+            "id": "69pHpbXQUapyazWqZw1O2d",
+            "name": "Kalamarico",
+            "spotifyUrl": "https://open.spotify.com/artist/69pHpbXQUapyazWqZw1O2d"
+          }
+        ],
+        "isCollab": false
+      }
+    ]
+  },
   {
     "id": "4JRvW2i6lzFIoZT3TSJjtw",
     "name": "Tribe",
