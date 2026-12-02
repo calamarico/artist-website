@@ -1030,4 +1030,342 @@ if(hrWatching){
 }
 const barWidth=110;round(SW/2-barWidth/2,13,barWidth,8,3,'#22304344');if(hrWatching)round(SW/2-barWidth/2,13,barWidth,8,3,'#e36ba2');else if(p.cooldown)round(SW/2-barWidth/2,13,barWidth*(1-p.cooldown/29),8,3,'#f36b6b');else round(SW/2-barWidth/2,13,barWidth,8,3,'#71bd91');text(hrWatching?'RR. HH. INSPECCIONANDO':'ATAQUE',SW/2,38,11,'#253f57','center');}
 let last=performance.now();function loop(t){const dt=Math.min(2.5,(t-last)/16.667);last=t;update(dt);draw();requestAnimationFrame(loop)}requestAnimationFrame(loop);
-</script></body></html>
+</script>
+<script id="crazy-carla-fx">
+// ════════════════════════════════════════════════════════════════════════════
+// CRAZY CARLA · FX LAYER
+// Capa de post-procesado WebGL. No modifica la lógica del juego: se engancha
+// envolviendo draw() / update() / puff() y lee el estado global (p, cam, madness,
+// meeting, boss, endScreen, hrWatching…).
+//  · Supersampling: el canvas 2D se pinta a 2x/3x según la pantalla → nítido en Retina.
+//  · Bloom selectivo (solo colores saturados: sangre, pantallas, UI), aberración
+//    cromática, ondas de choque en cada muerte, hit-stop, zoom punch, viñeta, grano.
+//  · Modo locura: foco de luz sobre Carla, parpadeo, tinte, scanlines y distorsión.
+//  · RR. HH. mirando: bordes rojos pulsantes de alerta.
+//  · Jefa final: encuadre cinematográfico (pull-back) en las intros, punch en cada machaque.
+//  · Tecla G: activa/desactiva los efectos.
+// ════════════════════════════════════════════════════════════════════════════
+(() => {
+  // ── Ajustes (tócalos para tunear el look) ─────────────────────────────────
+  const FX = {
+    maxSupersample: 2,     // multiplicador máximo de resolución del canvas 2D (3 = ~18 MB/frame de upload, no compensa)
+    bloom: 0.6,            // intensidad base del bloom
+    bloomMadness: 1.35,    // bloom en modo locura
+    bloomBoss: 1.0,        // bloom en la pelea final
+    hitStopKill: 3.5,      // frames congelados al matar (unidades de dt ≈ 16.7 ms)
+    hitStopBoss: 6,        // frames congelados al herir a la jefa
+    hitStopMadness: 12,    // frames congelados al entrar en modo locura
+    grain: 0.035,
+    vignette: 0.28,
+  };
+
+  // ── Estado de efectos ─────────────────────────────────────────────────────
+  const S = {
+    enabled: true, hitStop: 0,
+    flash: 0, flashCol: [1, 1, 1], chroma: 0, zoom: 0, zoomC: [0.5, 0.5],
+    shake: 0, mad: 0, hr: 0, bars: 0, desat: 0, gold: 0,
+    shocks: [], prevShake: 0, prevMashes: 0, prevMadness: false, prevStage: null,
+    last: performance.now(),
+  };
+
+  const SRC = C;               // canvas original del juego
+  let k = 1;                   // factor de supersampling actual
+
+  // ── Canvas WebGL ──────────────────────────────────────────────────────────
+  const glc = document.createElement('canvas');
+  glc.setAttribute('aria-label', SRC.getAttribute('aria-label') || '');
+  SRC.after(glc);
+  const gl = glc.getContext('webgl', { antialias: false, alpha: false, premultipliedAlpha: false, preserveDrawingBuffer: false });
+  let glOK = !!gl;
+
+  function applyVisibility() {
+    const useGL = glOK && S.enabled;
+    glc.style.display = useGL ? 'block' : 'none';
+    SRC.style.display = useGL ? 'none' : 'block';
+  }
+
+  // ── Supersampling del canvas 2D ───────────────────────────────────────────
+  function updateSupersample() {
+    const shown = (glOK && S.enabled) ? glc : SRC;
+    const w = shown.getBoundingClientRect().width || SW;
+    const dpr = window.devicePixelRatio || 1;
+    const nk = Math.max(1, Math.min(FX.maxSupersample, Math.round((w * dpr) / SW)));
+    if (nk !== k) {
+      k = nk;
+      SRC.width = SW * k; SRC.height = SH * k;
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    }
+    if (glOK) {
+      const gw = Math.round(w * dpr), gh = Math.round(gw * 9 / 16);
+      if (glc.width !== gw || glc.height !== gh) { glc.width = gw; glc.height = gh; resizeTargets(); }
+    }
+  }
+
+  // ── WebGL: shaders y targets ──────────────────────────────────────────────
+  const VS = `attribute vec2 aPos;varying vec2 vUv;void main(){vUv=aPos*.5+.5;gl_Position=vec4(aPos,0.,1.);}`;
+
+  // Bright-pass selectivo: solo brilla lo saturado y luminoso (sangre, monitores,
+  // HUD…), no el fondo azul claro de la oficina, que si no lo lavaría todo.
+  const FS_BRIGHT = `precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform float uLow;
+  void main(){vec3 c=texture2D(uTex,vUv).rgb;float mx=max(c.r,max(c.g,c.b)),mn=min(c.r,min(c.g,c.b));
+  float sat=mx-mn;float w=smoothstep(.30-uLow,.75-uLow,sat)*smoothstep(.35,.85,mx);
+  gl_FragColor=vec4(c*w,1.);}`;
+
+  const FS_BLUR = `precision mediump float;varying vec2 vUv;uniform sampler2D uTex;uniform vec2 uDir;
+  void main(){vec3 c=texture2D(uTex,vUv).rgb*.227027;
+  c+=texture2D(uTex,vUv+uDir*1.3846).rgb*.316216;c+=texture2D(uTex,vUv-uDir*1.3846).rgb*.316216;
+  c+=texture2D(uTex,vUv+uDir*3.2308).rgb*.070270;c+=texture2D(uTex,vUv-uDir*3.2308).rgb*.070270;
+  gl_FragColor=vec4(c,1.);}`;
+
+  const FS_FINAL = `precision highp float;varying vec2 vUv;
+  uniform sampler2D uScene,uBloom;uniform vec2 uRes,uSpot,uShake,uZoomC;
+  uniform float uTime,uChroma,uFlash,uMad,uHR,uBars,uZoom,uDesat,uGold,uBloomAmt,uGrain,uVig;
+  uniform vec3 uFlashCol;uniform vec4 uShock[4];
+  const float A=16./9.;
+  float hash(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+  void main(){
+    vec2 uv=vUv;
+    float bb=uBars*.075;uv=.5+(uv-.5)/(1.-2.*bb);bool outside=uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.;
+    uv=uZoomC+(uv-uZoomC)/(1.+uZoom);
+    uv+=uShake;
+    if(uMad>.001){vec2 c=uv-.5;uv=.5+c*(1.+uMad*.05*dot(c,c));
+      uv.x+=sin(uv.y*38.+uTime*3.1)*.0011*uMad;}
+    for(int i=0;i<4;i++){vec4 s=uShock[i];if(s.w<=0.)continue;
+      vec2 d=uv-s.xy;d.x*=A;float dist=length(d);float r=s.z*.75;
+      float ring=smoothstep(.08,0.,abs(dist-r))*(1.-s.z);
+      vec2 n=d/max(dist,1e-4);n.x/=A;uv-=n*ring*.022*s.w;}
+    float ca=uChroma*.007+uMad*.0016+.0005;vec2 dir=uv-.5;
+    vec3 col=vec3(texture2D(uScene,uv+dir*ca).r,texture2D(uScene,uv).g,texture2D(uScene,uv-dir*ca).b);
+    col+=texture2D(uBloom,uv).rgb*uBloomAmt;
+    col=(col-.5)*1.06+.5;
+    float l=dot(col,vec3(.299,.587,.114));col=mix(vec3(l),col,1.1-uDesat);
+    if(uMad>.001){
+      col=mix(col,col*vec3(1.16,.84,1.02),uMad*.6);
+      vec2 sd=vUv-uSpot;sd.x*=A;float spot=smoothstep(1.,.14,length(sd));
+      float fl=.9+.1*step(.45,hash(vec2(floor(uTime*13.),3.)));
+      col*=mix(1.,(.38+.72*spot)*fl,uMad*.75);
+      col*=1.-uMad*.06*(.5+.5*sin(vUv.y*uRes.y*1.5708));}
+    col=mix(col,col*vec3(1.12,1.,.72)+vec3(.05,.035,0.),uGold);
+    vec2 vd=vUv-.5;vd.x*=A*.72;float vig=smoothstep(.9,.28,length(vd));
+    col*=mix(1.-uVig-uMad*.15,1.,vig);
+    float pulse=.55+.45*sin(uTime*7.);
+    col=mix(col,vec3(.92,.04,.1),(1.-vig)*uHR*pulse*.42);
+    col=mix(col,uFlashCol,uFlash);
+    col+=(hash(vUv*uRes+fract(uTime*7.)*91.)-.5)*uGrain;
+    if(outside)col=vec3(0.);
+    gl_FragColor=vec4(clamp(col,0.,1.),1.);
+  }`;
+
+  let P = {}, quad, texScene, rtA, rtB;
+
+  function compile(fs) {
+    const mk = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh)); return sh; };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, mk(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(pr, 0, 'aPos'); gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+    const u = {}; const n = gl.getProgramParameter(pr, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(pr, i).name.replace('[0]', ''); u[name] = gl.getUniformLocation(pr, name); }
+    return { pr, u };
+  }
+  function makeTex() {
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+  function makeRT(w, h) {
+    const tex = makeTex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { tex, fb, w, h };
+  }
+  function resizeTargets() {
+    if (!glOK) return;
+    const w = Math.max(64, Math.round(glc.width / 4)), h = Math.max(36, Math.round(glc.height / 4));
+    for (const rt of [rtA, rtB]) if (rt) { gl.deleteTexture(rt.tex); gl.deleteFramebuffer(rt.fb); }
+    rtA = makeRT(w, h); rtB = makeRT(w, h);
+  }
+  function initGL() {
+    P.bright = compile(FS_BRIGHT); P.blur = compile(FS_BLUR); P.final = compile(FS_FINAL);
+    quad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    texScene = makeTex();
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  }
+  function pass(prog, target, tex, setup) {
+    gl.useProgram(prog.pr);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
+    gl.viewport(0, 0, target ? target.w : glc.width, target ? target.h : glc.height);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (prog.u.uTex) gl.uniform1i(prog.u.uTex, 0);
+    setup && setup(prog.u);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  if (glOK) {
+    try { initGL(); }
+    catch (err) { console.warn('[CrazyCarla FX] WebGL no disponible, sigo sin efectos:', err); glOK = false; }
+    glc.addEventListener('webglcontextlost', e => { e.preventDefault(); glOK = false; applyVisibility(); });
+  }
+  applyVisibility();
+  updateSupersample();
+  if (glOK) resizeTargets();
+  new ResizeObserver(updateSupersample).observe(document.querySelector('.game'));
+  window.addEventListener('resize', updateSupersample);
+
+  // ── Disparadores de efectos ───────────────────────────────────────────────
+  const toUv = (x, y) => [clamp((x - cam) / SW, 0, 1), clamp(1 - y / SH, 0, 1)];
+  function shock(uvPos, strength) {
+    S.shocks.push({ x: uvPos[0], y: uvPos[1], age: 0, s: strength });
+    if (S.shocks.length > 4) S.shocks.shift();
+  }
+  function punch(uvPos, zoom) { S.zoom = Math.max(S.zoom, zoom); S.zoomC = uvPos; }
+  function flash(col, amt) { S.flashCol = col; S.flash = Math.max(S.flash, amt); }
+
+  function onKill(x, y) {
+    const uv = toUv(x, y);
+    shock(uv, 1); punch(uv, 0.025);
+    S.chroma = Math.max(S.chroma, 0.7); S.shake = Math.max(S.shake, 0.5);
+    flash([1, 0.95, 0.9], 0.12);
+    S.hitStop = Math.max(S.hitStop, FX.hitStopKill);
+  }
+  function onBossHit(x, y) {
+    const uv = toUv(x, y);
+    shock(uv, 1.5); punch(uv, 0.04);
+    S.chroma = Math.max(S.chroma, 1.1); S.shake = Math.max(S.shake, 0.9);
+    flash([1, 0.85, 0.85], 0.18);
+    S.hitStop = Math.max(S.hitStop, FX.hitStopBoss);
+  }
+  function onCarlaHurt() {
+    S.chroma = Math.max(S.chroma, 1.4); S.shake = Math.max(S.shake, 1);
+    flash([0.85, 0.05, 0.1], 0.32);
+  }
+  function onMadness() {
+    shock([0.5, 0.5], 2.2); punch([0.5, 0.5], 0.06);
+    S.chroma = 2; S.shake = 1.4;
+    flash([1, 0.15, 0.55], 0.65);
+    S.hitStop = Math.max(S.hitStop, FX.hitStopMadness);
+  }
+
+  // ── Hooks sobre el juego (envolvemos, no reescribimos) ────────────────────
+  const origPuff = window.puff, origUpdate = window.update, origDraw = window.draw;
+
+  window.puff = function (x, y, name) {
+    origPuff(x, y, name);
+    if (name === '¡AY!' || name === '¡AU!') return;   // daño a Carla: lo detecta p.shake
+    if (name === '¡ZAS!') onBossHit(x, y); else onKill(x, y);
+  };
+
+  window.update = function (dt) {
+    if (S.enabled && S.hitStop > 0) { S.hitStop -= dt; return; }   // hit-stop
+    origUpdate(dt);
+  };
+
+  window.draw = function () {
+    ctx.setTransform(k, 0, 0, k, 0, 0);
+    origDraw();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (glOK && S.enabled) render();
+  };
+
+  // ── Render por frame ──────────────────────────────────────────────────────
+  const approach = (v, target, rate, dt) => v + (target - v) * Math.min(1, rate * dt);
+
+  function render() {
+    const now = performance.now();
+    const dt = Math.min(3, (now - S.last) / 16.667); S.last = now;
+
+    // Lectura de estado del juego → eventos
+    if (p.shake > S.prevShake + 5) onCarlaHurt();
+    S.prevShake = p.shake;
+    if (madness && !S.prevMadness) onMadness();
+    S.prevMadness = madness;
+    const stage = meeting ? meeting.stage : null;
+    if (boss && stage === 'boss_clash' && boss.mashes > S.prevMashes) {
+      punch([0.5, 0.45], 0.018 + Math.min(0.03, boss.mashes * 0.0012)); S.chroma = Math.max(S.chroma, 0.5);
+    }
+    S.prevMashes = boss ? boss.mashes : 0;
+    if (stage !== S.prevStage && (stage === 'boss_fight' && S.prevStage === 'boss_intro')) {
+      flash([1, 1, 1], 0.4); shock([0.5, 0.5], 1.6);
+    }
+    S.prevStage = stage;
+
+    // Objetivos suaves
+    const inBoss = !!(stage && stage.startsWith('boss_'));
+    S.mad = approach(S.mad, madness && !endScreen ? 1 : 0, 0.03, dt);
+    S.hr = approach(S.hr, hrWatching && !meeting ? 1 : 0, 0.12, dt);
+    S.bars = approach(S.bars, (stage === 'boss_intro' || stage === 'boss_clash_intro') ? 1 : 0, 0.08, dt);
+    S.gold = approach(S.gold, endScreen === 'victory' ? 1 : 0, 0.04, dt);
+    S.desat = approach(S.desat, endScreen === 'gameover' ? 0.85 : 0, 0.04, dt);
+
+    // Decaimientos
+    S.flash *= Math.pow(0.86, dt); S.chroma *= Math.pow(0.9, dt);
+    S.zoom *= Math.pow(0.85, dt); S.shake *= Math.pow(0.85, dt);
+    for (const s of S.shocks) s.age += 0.028 * dt;
+    S.shocks = S.shocks.filter(s => s.age < 1);
+
+    const bloomAmt = madness ? FX.bloomMadness : inBoss ? FX.bloomBoss : FX.bloom;
+    const spot = [clamp((p.x - cam) / SW, 0, 1), clamp(1 - (FLOOR + p.y - 110) / SH, 0, 1)];
+    const sh = S.shake * 0.006;
+
+    // 1) Escena → textura
+    gl.bindTexture(gl.TEXTURE_2D, texScene);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, SRC);
+
+    // 2) Bloom: bright-pass a 1/4 de resolución + 2 iteraciones de blur separable
+    pass(P.bright, rtA, texScene, u => gl.uniform1f(u.uLow, S.mad * 0.12));
+    for (let i = 0; i < 2; i++) {
+      pass(P.blur, rtB, rtA.tex, u => gl.uniform2f(u.uDir, (1 + i) / rtA.w, 0));
+      pass(P.blur, rtA, rtB.tex, u => gl.uniform2f(u.uDir, 0, (1 + i) / rtA.h));
+    }
+
+    // 3) Composición final
+    const prog = P.final;
+    gl.useProgram(prog.pr);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, rtA.tex);
+    gl.uniform1i(prog.u.uBloom, 1);
+    pass(prog, null, texScene, u => {
+      gl.uniform1i(u.uScene, 0);
+      gl.uniform2f(u.uRes, glc.width, glc.height);
+      gl.uniform2f(u.uSpot, spot[0], spot[1]);
+      gl.uniform2f(u.uZoomC, S.zoomC[0], S.zoomC[1]);
+      gl.uniform2f(u.uShake, (Math.random() - 0.5) * sh, (Math.random() - 0.5) * sh);
+      gl.uniform1f(u.uTime, now / 1000);
+      gl.uniform1f(u.uChroma, S.chroma);
+      gl.uniform1f(u.uFlash, Math.min(1, S.flash));
+      gl.uniform3fv(u.uFlashCol, S.flashCol);
+      gl.uniform1f(u.uMad, S.mad);
+      gl.uniform1f(u.uHR, S.hr);
+      gl.uniform1f(u.uBars, S.bars);
+      gl.uniform1f(u.uZoom, S.zoom);
+      gl.uniform1f(u.uDesat, S.desat);
+      gl.uniform1f(u.uGold, S.gold);
+      gl.uniform1f(u.uBloomAmt, bloomAmt);
+      gl.uniform1f(u.uGrain, FX.grain);
+      gl.uniform1f(u.uVig, FX.vignette);
+      const arr = new Float32Array(16);
+      S.shocks.forEach((s, i) => arr.set([s.x, s.y, s.age, s.s], i * 4));
+      gl.uniform4fv(u.uShock, arr);
+    });
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(gl.TEXTURE0);
+  }
+
+  // ── Tecla G: on/off ───────────────────────────────────────────────────────
+  window.addEventListener('keydown', e => {
+    if ((e.key === 'g' || e.key === 'G') && !e.repeat && glOK) {
+      S.enabled = !S.enabled; S.hitStop = 0; applyVisibility(); updateSupersample();
+    }
+  });
+  const ins = document.querySelector('.instructions > div');
+  if (ins && glOK) ins.insertAdjacentHTML('beforeend', ' · <span class="key">G</span> Efectos');
+
+  window.__crazyCarlaFX = { FX, S };   // para tunear desde la consola
+})();
+</script>
+</body></html>
