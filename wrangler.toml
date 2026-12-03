@@ -1,0 +1,21 @@
+# Configuración de Cloudflare Pages para kalamarico.com.
+#
+# Generado con `wrangler pages download config kalamarico-music-website` y
+# ampliado con la base D1 del ranking de Cry Nacho Cry. Mientras este fichero
+# exista, es la fuente de verdad de los bindings: lo que se cambie en el panel
+# de Cloudflare (Settings → Bindings / Variables) se ignora en el siguiente
+# despliegue, así que cualquier binding nuevo va aquí.
+name = "kalamarico-music-website"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-04-27"
+
+# Sin secciones [env.*] a propósito: así producción y previews heredan lo de
+# arriba. Los bindings no se heredan dentro de un [env.production], habría que
+# repetirlos.
+
+# Ranking TOP 5 de public/cry-nacho-cry-v1.6.html.
+# API en functions/api/cry-nacho/ranking.ts, esquema en migrations/.
+[[d1_databases]]
+binding = "CRY_NACHO_DB"
+database_name = "cry-nacho-ranking"
+database_id = "5f677553-e0f6-42cc-a2d1-cf62eba06cf9"
